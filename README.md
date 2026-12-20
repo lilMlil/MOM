@@ -1,5 +1,7 @@
 # NovelReader
 
+[Скачать NovelReader.apk для Android 10+](https://github.com/lilMlil/MOM/releases/latest/download/NovelReader.apk) · Тестовая сборка
+
 A native Kotlin and Compose reader for full-screen visual novels on Android 10 or later (API 29). A floating panel shows a locally recognized copy of a selected dialogue area. The underlying game remains unchanged.
 
 ## Build and install
