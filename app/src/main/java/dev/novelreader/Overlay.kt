@@ -4,10 +4,13 @@ import android.content.Context
 import android.graphics.*
 import android.view.*
 import android.view.WindowManager.LayoutParams
-import android.widget.TextView
+import android.widget.*
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.TypedValue
 import kotlin.math.hypot
 
-class Overlay(private val context: Context, private val toggle: () -> Unit) {
+class Overlay(private val context: Context, private val toggle: () -> Unit, private val menu: () -> Unit) {
     private val windows = if (android.os.Build.VERSION.SDK_INT >= 30) {
         val display = context.getSystemService(android.hardware.display.DisplayManager::class.java)
             .getDisplay(Display.DEFAULT_DISPLAY)
@@ -25,12 +28,28 @@ class Overlay(private val context: Context, private val toggle: () -> Unit) {
     private val button = TextView(windows)
     private val size = (48 * dp).toInt()
     private val position = params(size, size).apply { y = size * 2; x = size / 2 }
-    private val panel = TextView(windows)
+    private lateinit var measured: StaticLayout
+    private var pad = 0
+    private val panel = object : View(windows) {
+        override fun onDraw(canvas: Canvas) {
+            if (pages.isEmpty()) return
+            val page = pages[index]
+            val top = measured.getLineTop(page.first)
+            val bottom = measured.getLineBottom(page.last)
+            canvas.save()
+            canvas.translate(pad.toFloat(), (pad - top).toFloat())
+            canvas.clipRect(-pad, top, measured.width + pad, bottom)
+            measured.draw(canvas)
+            canvas.restore()
+        }
+    }
     private var picker: View? = null
     private var small = false
-    private var pages = emptyList<String>()
+    private var pages = emptyList<IntRange>()
     private var index = 0
     private var active = false
+    private var lastText = ""
+    private val styleView = TextView(windows)
 
     fun start() {
         button.apply {
@@ -42,10 +61,7 @@ class Overlay(private val context: Context, private val toggle: () -> Unit) {
             }
             setOnClickListener { toggle() }
             setOnLongClickListener {
-                small = !small
-                position.width = if (small) size * 2 / 3 else size
-                position.height = position.width
-                wm.updateViewLayout(button, position)
+                menu()
                 true
             }
             var x0 = 0f
@@ -90,47 +106,40 @@ class Overlay(private val context: Context, private val toggle: () -> Unit) {
         return Rect(0, 0, point.x, point.y)
     }
 
-    fun select(suggestion: Rect?, done: (Rect?) -> Unit) {
-        val view = object : View(windows) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textSize = dp * 17
-                textAlign = Paint.Align.CENTER
-                strokeWidth = dp * 2
-            }
-            val box = suggestion?.let { Rect(it) } ?: Rect()
-            var sx = 0
-            var sy = 0
-            override fun onDraw(canvas: Canvas) {
-                canvas.drawColor(0x55000000)
-                paint.style = Paint.Style.FILL
-                val hint = if (suggestion == null) "Drag over dialogue · Tap to cancel"
-                    else "Tap to accept · Drag to replace"
-                canvas.drawText(hint, width / 2f, height * .25f, paint)
-                paint.style = Paint.Style.STROKE
-                canvas.drawRect(box, paint)
-            }
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                val x = event.rawX.toInt()
-                val y = event.rawY.toInt()
-                if (event.action == MotionEvent.ACTION_DOWN) { sx = x; sy = y }
-                box.set(sx, sy, x, y)
-                box.sort()
-                invalidate()
-                if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
-                    cancelSelection()
-                    if (event.action == MotionEvent.ACTION_UP && box.width() < 6 * dp && box.height() < 6 * dp) {
-                        done(suggestion)
-                        return true
-                    }
-                    done(box.takeIf { event.action == MotionEvent.ACTION_UP &&
-                        it.intersect(bounds()) && it.width() > 40 * dp && it.height() > 24 * dp })
-                }
-                return true
-            }
-        }
-        picker = view
+    fun collapse() {
+        small = !small
+        position.width = if (small) size * 2 / 3 else size
+        position.height = position.width
+        reposition()
+    }
+
+    private fun showPicker(view: View) {
+        cancelSelection()
         wm.addView(view, params(-1, -1))
+        picker = view
+    }
+
+    fun select(suggestion: Rect?, done: (Rect?) -> Unit) {
+        showPicker(AreaEditor(windows, suggestion) { result ->
+            cancelSelection()
+            done(result)
+        })
+    }
+
+    fun actions(items: List<Pair<String, () -> Unit>>) {
+        val list = LinearLayout(windows).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(size, size, size, size)
+            setBackgroundColor(0xdd101621.toInt())
+        }
+        for ((title, action) in items) {
+            list.addView(Button(windows).apply {
+                text = title
+                isAllCaps = false
+                setOnClickListener { cancelSelection(); action() }
+            })
+        }
+        showPicker(ScrollView(windows).apply { isFillViewport = true; addView(list) })
     }
 
     fun reposition() {
@@ -145,8 +154,10 @@ class Overlay(private val context: Context, private val toggle: () -> Unit) {
     }
 
     private fun label() {
+        button.textSize = if (index < pages.lastIndex) 11f else 16f
+        button.contentDescription = if (index < pages.lastIndex) "Tap to continue" else "Reader · Hold for menu"
         button.text = when {
-            index < pages.lastIndex -> "›"
+            index < pages.lastIndex -> "Next"
             active -> "Ⅱ"
             else -> "Aa"
         }
@@ -154,49 +165,79 @@ class Overlay(private val context: Context, private val toggle: () -> Unit) {
 
     fun next(): Boolean {
         if (index >= pages.lastIndex) return false
-        panel.text = pages[++index]
+        index++
+        panel.invalidate()
         label()
         return true
     }
+
+    fun showBubble(show: Boolean) { button.visibility = if (show) View.VISIBLE else View.INVISIBLE }
 
     fun visible(show: Boolean) { panel.visibility = if (show) View.VISIBLE else View.INVISIBLE }
     fun clear(enabled: Boolean) {
         if (panel.parent != null) wm.removeViewImmediate(panel)
         pages = emptyList()
+        lastText = ""
         active = enabled
         label()
     }
 
     fun render(box: Rect, text: String) {
+        if (text.isNotBlank() && text == lastText && panel.parent != null) return
         clear(true)
         if (text.isBlank()) return
-        val layout = params(box.width(), box.height()).apply {
-            x = box.left
-            y = box.top
-            flags = flags or LayoutParams.FLAG_NOT_TOUCHABLE
-            alpha = context.prefs.getFloat("Opacity", 1f).coerceAtMost(context.alphaLimit)
+        lastText = text
+        val style = styleView.apply { style() }
+        val p = context.prefs
+        val minimum = p.getFloat("Minimum", 12f)
+        val screen = bounds()
+        val preferred = maxOf(minimum, p.getFloat("Size", 21f))
+        fun pixels(sp: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, windows.resources.displayMetrics)
+        pad = style.paddingLeft
+        val width = maxOf(box.width(), (2 * pixels(preferred)).toInt() + 2 * pad).coerceAtMost(screen.width())
+        val limit = if (p.getBoolean("Chunks", false)) 100 else Int.MAX_VALUE
+        // Draw the same StaticLayout we measure. Re-laying out page substrings
+        // in a TextView can change wrapping, fallback metrics and font padding.
+        fun layout(sp: Float): StaticLayout {
+            val paint = TextPaint(style.paint).apply { textSize = pixels(sp); color = style.currentTextColor }
+            return StaticLayout.Builder.obtain(text, 0, text.length, paint, width - 2 * pad)
+                .setIncludePad(true).setUseLineSpacingFromFallbacks(true)
+                .setLineSpacing(0f, style.lineSpacingMultiplier).build()
         }
-        panel.style()
-        val limit = if (context.prefs.getBoolean("Chunks", false)) 100 else Int.MAX_VALUE
-        val available = (box.width() - 2 * panel.paddingLeft).coerceAtLeast(1)
-        val lines = android.text.StaticLayout.Builder.obtain(text, 0, text.length, panel.paint, available)
-            .setLineSpacing(0f, panel.lineSpacingMultiplier).build()
-        pages = buildList {
-            var first = 0
-            for (line in 0 until lines.lineCount) {
-                val start = lines.getLineStart(first)
-                if (line > first && (lines.getLineBottom(line) - lines.getLineTop(first) >
-                        box.height() - 2 * panel.paddingTop || lines.getLineEnd(line) - start > limit)) {
-                    add(text.substring(start, lines.getLineStart(line)).trim())
-                    first = line
-                }
-            }
-            add(text.substring(lines.getLineStart(first)).trim())
-        }.filter { it.isNotBlank() }
+        val minimumLayout = layout(minimum)
+        val tallest = (0 until minimumLayout.lineCount).maxOf {
+            minimumLayout.getLineBottom(it) - minimumLayout.getLineTop(it)
+        }
+        // If a selection at the very top cannot hold even one line, shift it down.
+        val bottom = maxOf(box.bottom, tallest + 2 * pad).coerceAtMost(screen.height())
+        // Keep a strip for the bubble when the panel would fill the display.
+        val upperLimit = if (screen.height() - bottom >= position.height) 0
+            else minOf(position.height + (28 * dp).toInt(), bottom - tallest - 2 * pad).coerceAtLeast(0)
+        val capacity = bottom - upperLimit - 2 * pad
+        val fit = fitText(preferred, minimum, minOf(box.height() - 2 * pad, capacity), capacity, limit) { sp ->
+            measured = if (sp == minimum) minimumLayout else layout(sp)
+            List(measured.lineCount) { Line(measured.getLineBottom(it), measured.getLineEnd(it)) }
+        }
+        pages = fit.pages.filter { range ->
+            text.substring(measured.getLineStart(range.first), measured.getLineEnd(range.last)).isNotBlank()
+        }
         index = 0
-        panel.text = pages.first()
+        panel.background = style.background
+        val layout = params(width, fit.height + 2 * pad).apply {
+            x = minOf(box.left, screen.width() - width)
+            y = bottom - height
+            flags = flags or LayoutParams.FLAG_NOT_TOUCHABLE
+            alpha = p.getFloat("Opacity", 1f).coerceAtMost(context.alphaLimit)
+        }
         visible(true)
         wm.addView(panel, layout)
+        // Keep the separate Next button above the non-touchable reading panel.
+        if (Rect.intersects(Rect(layout.x, layout.y, layout.x + width, bottom),
+                Rect(position.x, position.y, position.x + position.width, position.y + position.height))) {
+            position.y = if (layout.y < position.height && screen.height() - bottom >= position.height)
+                bottom else (layout.y - position.height).coerceAtLeast(0)
+            reposition()
+        }
         label()
     }
 

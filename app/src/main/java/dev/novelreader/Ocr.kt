@@ -23,18 +23,23 @@ class Ocr(private val context: Context) {
         if (script == "Cyrillic") {
             val engine = russian ?: initRussian().also { russian = it }
             engine.setImage(bitmap)
-            return try { engine.getUTF8Text().orEmpty() } finally { engine.clear() }
+            return try { mergeLines(engine.getUTF8Text().orEmpty()) } finally { engine.clear() }
         }
-        return recognize(bitmap, script).text
+        return paragraphs(recognize(bitmap, script).textBlocks.mapNotNull { block ->
+            block.boundingBox?.let { Fragment(Block(it.left, it.top, it.right, it.bottom), block.text) }
+        })
     }
 
     fun suggest(bitmap: Bitmap, script: String): Rect? {
-        val best = recognize(bitmap, script).textBlocks
-            .mapNotNull { it.boundingBox }
-            .filter { it.width() > bitmap.width / 8 }
-            .maxByOrNull { it.width() * it.height() } ?: return null
-        return Rect(best).apply {
-            inset(-bitmap.width / 16, -bitmap.height / 12)
+        // The caller supplies only the lower 60%. Latin locates Cyrillic
+        // glyphs geometrically, while the actual transcription uses Tesseract.
+        val blocks = recognize(bitmap, script).textBlocks.mapNotNull { block ->
+            block.boundingBox?.let { Block(it.left, it.top, it.right, it.bottom) }
+        }.filter { it.height > 0 && it.right > it.left }
+        android.util.Log.d("NovelReader", "Detection: ${blocks.size} usable ML Kit blocks in lower 60%")
+        val best = largestCluster(blocks) ?: return null
+        return Rect(best.left, best.top, best.right, best.bottom).apply {
+            inset(-bitmap.width / 40, -bitmap.height / 24)
             if (!intersect(0, 0, bitmap.width, bitmap.height)) return null
         }
     }

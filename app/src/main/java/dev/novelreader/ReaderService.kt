@@ -9,13 +9,15 @@ import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.provider.Settings
 import android.widget.Toast
+import android.util.Log
+import kotlin.math.roundToInt
 import java.util.concurrent.Executors
 
 class ReaderService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val foreground by lazy { Foreground(this) }
-    private val overlay by lazy { Overlay(this, ::toggle) }
+    private val overlay by lazy { Overlay(this, ::toggle, ::menu) }
     private val ocr by lazy { Ocr(this) }
     private var capture: Capture? = null
     private var region: Rect? = null
@@ -23,6 +25,7 @@ class ReaderService : Service() {
     private var generation = 0
     private var busy = false
     private var selecting = false
+    private var emptySlides = 0
     private var shown = false
     private var single = false
     private val temporary = mutableMapOf<String, String>()
@@ -72,67 +75,167 @@ class ReaderService : Service() {
             "landscape" else "portrait"
     }
 
+    // Keep the original key as slot 1 so existing installations need no migration.
+    private fun slotKey(id: Int) = if (id == 1) key else "$key/$id"
+    private fun get(name: String) = temporary[name] ?: prefs.getString(name, null)
+    private fun put(name: String, value: String?) {
+        if (key.startsWith("box/temporary/")) {
+            if (value == null) temporary.remove(name) else temporary[name] = value
+        } else prefs.edit().putString(name, value).apply()
+    }
+
+    private fun slots(): List<Int> = (temporary.keys + prefs.all.keys).mapNotNull {
+        when {
+            it == key -> 1
+            it.startsWith("$key/") -> it.substringAfterLast('/').toIntOrNull()
+            else -> null
+        }
+    }.sorted()
+
+    private fun activeSlot(): Int {
+        val saved = get("active/$key")?.toIntOrNull()
+        return saved?.takeIf { get(slotKey(it)) != null } ?: slots().firstOrNull() ?: 1
+    }
+
     private fun restore(): Rect? {
-        val raw = temporary[key] ?: prefs.getString(key, null) ?: return null
+        val raw = get(slotKey(activeSlot())) ?: return null
         val values = raw.split(",").map { it.toFloat() }
         val screen = overlay.bounds()
-        fun x(i: Int) = (values[i] * screen.width()).toInt()
-        fun y(i: Int) = (values[i] * screen.height()).toInt()
+        fun x(i: Int) = (values[i] * screen.width()).roundToInt()
+        fun y(i: Int) = (values[i] * screen.height()).roundToInt()
         return Rect(x(0), y(1), x(2), y(3))
     }
 
     private fun activate(box: Rect?) {
         generation++
+        selecting = false
+        emptySlides = 0
         shown = false
         region = box
         capture?.reset()
+        overlay.showBubble(true)
         overlay.clear(box != null)
     }
 
     private fun toggle() {
         if (selecting) return
+        val target = currentKey()
+        if (target != key) activate(null)
+        key = target
         if (overlay.next()) return
         if (region != null) return activate(null)
-        key = currentKey()
-        restore()?.let { return activate(it) }
-        selecting = true
-        val script = prefs.getString("Script", "Latin")!!
-        if (!busy && prefs.getBoolean("Suggest", false) && script != "Cyrillic") {
-            val bottom = overlay.bounds().apply { top = height() / 2 }
-            val image = capture?.snapshot(bottom)
-            if (image != null) {
-                val revision = generation
-                busy = true
-                worker.execute {
-                    val guess = runCatching { ocr.suggest(image, script) }.getOrNull()
-                    image.recycle()
-                    main.post {
-                        busy = false
-                        if (revision == generation) {
-                            if (key == currentKey()) pick(guess?.apply { offset(0, bottom.top) })
-                            else selecting = false
-                        }
-                    }
-                }
-                return
-            }
-        }
-        pick(null)
+        resumeOrSelect()
     }
 
-    private fun pick(suggestion: Rect?) {
+    private fun resumeOrSelect() {
+        val saved = restore()
+        when {
+            saved != null -> activate(saved)
+            prefs.getBoolean("Suggest", true) -> detect()
+            else -> pick(null)
+        }
+    }
+
+    private fun menu() {
+        val target = currentKey()
+        val previous = region.takeIf { key == target }
+        key = target
+        activate(null)
+        selecting = true
+        val ids = slots()
+        val active = activeSlot()
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items += "Select area manually" to { pick(restore()) }
+        items += "Auto-detect area" to { detect() }
+        items += "Toggle overlay on/off" to { if (previous == null) resumeOrSelect() else activate(null) }
+        items += "Reset area for this app" to {
+            put(slotKey(active), null)
+            put("active/$key", null)
+            activate(null)
+        }
+        items += "Settings" to {
+            activate(null)
+            startActivity(Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+        }
+        items += "Add another area" to { pick(null, (ids.maxOrNull() ?: 0) + 1) }
+        for (id in ids) {
+            val suffix = if (active == id) " (current)" else ""
+            items += "Read area $id$suffix" to {
+                put("active/$key", id.toString())
+                activate(restore())
+            }
+            items += "Delete area $id" to {
+                put(slotKey(id), null)
+                activate(if (id == active) null else previous)
+            }
+        }
+        items += "Resize bubble" to { overlay.collapse(); activate(previous) }
+        items += "Close" to { activate(previous) }
+        overlay.actions(items)
+    }
+
+    private fun detect(recovery: Boolean = false) {
+        activate(null)
+        selecting = true
+        val revision = generation
+        val script = prefs.getString("Script", "Latin")!!
+        val bottom = overlay.bounds().apply { top = height() * 2 / 5 }
+        if (!single) {
+            capture?.discard()
+            overlay.showBubble(false)
+        }
+        fun finish(guess: Rect?, reason: String) {
+            if (revision != generation) return
+            overlay.showBubble(true)
+            if (currentKey() != key) {
+                Log.d("NovelReader", "Detection cancelled: foreground app changed")
+                return activate(null)
+            }
+            if (guess == null) {
+                Log.d("NovelReader", "Detection failed: $reason")
+                if (recovery) activate(restore()) else pick(null)
+            } else {
+                guess.offset(0, bottom.top)
+                Log.d("NovelReader", "Detection succeeded: largest cluster $guess")
+                pick(guess)
+            }
+        }
+        // Give the compositor time to remove our previous menu or panel.
+        fun snapshot(attempt: Int) {
+            if (revision != generation) return
+            val image = runCatching { capture?.snapshot(bottom) }.getOrNull()
+            if (image == null) {
+                if (attempt < 3) main.postDelayed({ snapshot(attempt + 1) }, 120)
+                else finish(null, "no capture frame after four attempts")
+                return
+            }
+            overlay.showBubble(true)
+            worker.execute {
+                val result = runCatching { ocr.suggest(image, script) }
+                image.recycle()
+                main.post {
+                    finish(result.getOrNull(), result.exceptionOrNull()?.javaClass?.simpleName
+                        ?: "no usable lower-screen blocks")
+                }
+            }
+        }
+        main.postDelayed({ snapshot(0) }, 150)
+    }
+
+    private fun pick(suggestion: Rect?, id: Int = activeSlot()) {
+        selecting = true
         overlay.select(suggestion) { box ->
-            selecting = false
+            if (key != currentKey()) return@select activate(null)
             if (box != null) {
                 val screen = overlay.bounds()
                 val w = screen.width().toFloat()
                 val h = screen.height().toFloat()
-                val value = listOf(box.left/w, box.top/h, box.right/w, box.bottom/h).joinToString(",")
-                if (key.startsWith("box/temporary/")) temporary[key] = value
-                else prefs.edit().putString(key, value).apply()
-                if (!single) capture?.discard()
-                activate(box)
+                put(slotKey(id), listOf(box.left/w, box.top/h, box.right/w, box.bottom/h).joinToString(","))
+                put("active/$key", id.toString())
             }
+            if (!single) capture?.discard()
+            activate(box ?: restore())
         }
     }
 
@@ -140,7 +243,10 @@ class ReaderService : Service() {
         override fun run() {
             try {
                 check(Settings.canDrawOverlays(this@ReaderService))
-                if (region != null && currentKey() != key) activate(null)
+                if ((region != null || selecting) && currentKey() != key) {
+                    overlay.cancelSelection()
+                    activate(null)
+                }
                 if (region != null && !busy) {
                     val revision = generation
                     // A whole-display mirror includes our own panel. Drain stale frames first.
@@ -182,7 +288,11 @@ class ReaderService : Service() {
                     } else {
                         val text = result.getOrThrow()
                         shown = text.isNotEmpty()
-                        runCatching { overlay.render(box, text) }.onFailure { stopSelf() }
+                        emptySlides = if (shown) 0 else emptySlides + 1
+                        if (emptySlides >= 3 && prefs.getBoolean("Suggest", true)) {
+                            Log.d("NovelReader", "Retry detection after three changed empty slides")
+                            detect(recovery = true)
+                        } else runCatching { overlay.render(box, text) }.onFailure { stopSelf() }
                     }
                 }
             }

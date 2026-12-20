@@ -70,7 +70,7 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())
             .padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("NovelReader", style = MaterialTheme.typography.headlineLarge)
-            Text("Read dialogue in a floating panel. Tap Aa in a game and drag around the text. Drag Aa to move it, hold to shrink it, or tap to pause. Use › for the next page.")
+            Text("Read dialogue in a floating panel. Tap Aa to find dialogue. Drag to draw, resize with the corners and confirm. Hold the bubble for areas and settings. Tap Next to continue or Ⅱ to pause.")
             Text("Screen capture runs on this device. No screenshots are saved or sent. Stop before opening private content.", color = MaterialTheme.colorScheme.primary)
             if (!allowed) {
                 Text("Allow display over other apps for the bubble and reading panel.")
@@ -109,8 +109,8 @@ class MainActivity : ComponentActivity() {
             Text("Recognition", style = MaterialTheme.typography.titleLarge)
             Choice("Script", scripts)
             Text("Cyrillic uses a Russian model. Language and style changes apply to the next reading.")
-            Toggle("Suggest", "Suggest a dialogue box for ML Kit scripts")
-            Toggle("Chunks", "Short pages · tap › to continue")
+            Toggle("Suggest", "Auto-detect dialogue area", true)
+            Toggle("Chunks", "Short pages · tap Next to continue")
             Text("Reading style", style = MaterialTheme.typography.titleLarge)
             val previewStyle = remember(version) { { view: TextView ->
                 view.style()
@@ -125,6 +125,7 @@ class MainActivity : ComponentActivity() {
             Choice("Ink", inks.keys.toList(), "Cream")
             Choice("Font", fonts.keys.toList())
             Range("Size", 12f..42f, 21f, "Text size (sp)")
+            Range("Minimum", 10f..26f, 12f, "Minimum readable size (sp)")
             Range("Leading", 1f..1.8f, 1.18f, "Line spacing")
             Range("Tracking", 0f..0.18f, .02f, "Letter spacing (em)")
             HorizontalDivider()
@@ -132,11 +133,12 @@ class MainActivity : ComponentActivity() {
             val keys = prefs.all.keys.filter { it.startsWith("box/") }.sorted()
             if (keys.isEmpty()) Text("No saved regions yet.")
             keys.forEach { key ->
-                Text(key.removePrefix("box/").replace("/", " · "))
+                val fields = key.split("/")
+                Text("${fields[1]} · ${fields[2]} · Area ${fields.getOrNull(3) ?: "1"}")
                 OutlinedButton({
                     prefs.edit().remove(key).apply()
                     revision++
-                }) { Text("Reset region") }
+                }) { Text("Delete area") }
             }
         }
     }
@@ -163,8 +165,8 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Toggle(name: String, label: String) {
-        val checked = remember(revision) { prefs.getBoolean(name, false) }
+    private fun Toggle(name: String, label: String, default: Boolean = false) {
+        val checked = remember(revision) { prefs.getBoolean(name, default) }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, Modifier.weight(1f).padding(top = 12.dp))
             Switch(checked, { prefs.edit().putBoolean(name, it).apply(); revision++ })
